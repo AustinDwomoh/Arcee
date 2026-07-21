@@ -1,0 +1,385 @@
+package edu.augustana.csc305.project;
+
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import edu.augustana.csc305.project.controller.*;
+import edu.augustana.csc305.project.models.*;
+
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+
+import java.io.IOException;
+import java.time.LocalDate;
+import java.util.*;
+
+/**
+ * Populates Supabase with a complete, reasonably realistic dataset.
+ *
+ * IMPORTANT:
+ * - Creates real auth.users via Admin API (auto-confirmed email)
+ * - Then inserts matching rows into public.users
+ * - Satisfies FK: public.users.user_id -> auth.users.id
+ *
+ * Generates:
+ * - 1 organizer
+ * - 8 coaches
+ * - 2 referees
+ * - 8 * 6 = 48 players
+ * - 8 teams (with stats + default courts via TeamDB)
+ * - team_players links
+ * - 1 KNOCKOUT tournament (rounds + matches, no results)
+ * - 1 minimal league + league_teams + league_referees
+ */
+public class TestDataGenerator {
+
+    private static final Random RANDOM = new Random(42);
+
+    // MUST be power of 2 for knockout (2,4,8,16,...)
+    private static final String[] SCHOOLS = {
+            "Eagles", "Tigers", "Lions", "Panthers",
+            "Hawks", "Falcons", "Bulls", "Wolves"
+    };
+
+    // ---- Auth Admin client bits ----
+    private static final OkHttpClient CLIENT = new OkHttpClient();
+    private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+    private static final String SUPABASE_URL = DatabaseConnection.getSupabaseUrl();
+    private static final String SERVICE_KEY = DatabaseConnection.getSupabaseServiceKey();
+
+    private static void pause(String msg) {
+        System.out.println("\n--- " + msg + " ---");
+        System.out.println("Press ENTER to continue...");
+        try {
+            System.in.read();
+        } catch (Exception ignored) {
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println("=== GENERATING TEST DATA (WITH AUTH USERS) ===");
+
+        try {
+            // 1. USERS
+            pause("About to create USERS");
+            List<Organizer> organizers = createOrganizers(1);
+            pause("Organizers");
+            List<Coach> coaches = createCoaches(SCHOOLS.length);
+            pause("Coaches");
+            List<Referee> referees = createReferees(2);
+            pause("Referees");
+            List<Student> players = createPlayers(SCHOOLS.length * 6);
+            pause("Players created. Next: TEAMS");
+
+            // 2. TEAMS
+            List<Team> teams = createTeamsWithDbIds(SCHOOLS, coaches);
+
+            // 3. PLAYER → TEAM LINKS
+            pause("Teams created. Next: ASSIGN PLAYERS");
+            assignPlayersToTeams(teams, players);
+
+            // 4. TOURNAMENT
+            //pause("Players assigned. Next: TOURNAMENT");
+           // Tournament tournament = createTournament(teams, referees, organizers.get(0));
+
+            // 5. LEAGUE
+            //pause("Tournament built. Next: LEAGUE");
+            
+            createLeagueCore(teams, referees, organizers.get(0));
+
+            pause("Seed complete");
+            System.out.println("\n=== DONE SEEDING TEST DATA ===");
+
+        } catch (Exception e) {
+            System.out.println("FATAL ERROR DURING TEST DATA GENERATION");
+            e.printStackTrace();
+        }
+    }
+
+    // -----------------------------------------------------------
+    // AUTH ADMIN HELPERS
+    // -----------------------------------------------------------
+
+    /**
+     * Creates an auth user via Supabase Admin API with auto-confirmed email.
+     *
+     * @param email    email for the user
+     * @param password plain password
+     * @param username username to store in user_metadata
+     * @param role     role string: "player", "coach", "referee", "organizer"
+     * @return auth user UUID
+     */
+    private static UUID createAuthUser(String email, String password, String username, String role)
+            throws IOException {
+        JsonObject body = new JsonObject();
+        body.addProperty("email", email);
+        body.addProperty("password", password);
+        body.addProperty("email_confirm", true); // auto-confirm
+
+        // user_metadata -> what you normally use as raw_user_meta_data
+        JsonObject userMeta = new JsonObject();
+        userMeta.addProperty("username", username);
+        userMeta.addProperty("role", role.toUpperCase());
+        body.add("user_metadata", userMeta);
+
+        Request request = new Request.Builder()
+                .url(SUPABASE_URL + "/auth/v1/admin/users")
+                .addHeader("apikey", SERVICE_KEY)
+                .addHeader("Authorization", "Bearer " + SERVICE_KEY)
+                .post(RequestBody.create(body.toString(), JSON))
+                .build();
+
+        try (Response response = CLIENT.newCall(request).execute()) {
+            String respBody = response.body() != null ? response.body().string() : "";
+            int code = response.code();
+            System.out.println("AUTH ADMIN CREATE [" + code + "]: " + respBody);
+
+            if (code < 200 || code >= 300) {
+                throw new IOException("Failed to create auth user: " + respBody);
+            }
+
+            JsonObject json = JsonParser.parseString(respBody).getAsJsonObject();
+            if (json.has("id")) {
+                return UUID.fromString(json.get("id").getAsString());
+            } else if (json.has("user")) {
+                JsonObject u = json.getAsJsonObject("user");
+                if (u.has("id")) {
+                    return UUID.fromString(u.get("id").getAsString());
+                }
+            }
+
+            throw new IOException("Auth user created but no id returned: " + respBody);
+        }
+    }
+
+    /**
+     * Full user creation:
+     * - auth.users via Admin API
+     * - public.users with matching user_id
+     */
+   private static UUID createFullUser(String username, String role, String school) {
+
+    // Use real Gmail inbox with +suffix
+    String email = "otakuultimate298+" + username + "@gmail.com";
+
+    // Universal password for seed accounts
+    String password = "Arcee@"+username;
+
+    try {
+        UUID userId = createAuthUser(email, password, username, role);
+
+        Map<String, Object> data = new HashMap<>();
+        data.put("user_id", userId);
+        data.put("username", username);
+        data.put("role", role); // lowercase in public.users
+        data.put("school", school);
+
+       // DatabaseConnection.DbResponse res = DatabaseConnection.insert("users", data);
+       // if (!res.isSuccess()) {
+       //     System.out.println("  [users] INSERT FAILED for " + username + ": " + res.body);
+       // } else {
+       //     System.out.println("  ✓ public.users row for " + username);
+       // }
+
+        return userId;
+
+    } catch (IOException e) {
+        System.out.println("  ✗ ERROR creating auth/public user for " + username + ": " + e.getMessage());
+        return null;
+    }
+}
+
+
+    // -----------------------------------------------------------
+    // USERS
+    // -----------------------------------------------------------
+
+    private static List<Organizer> createOrganizers(int count) {
+        List<Organizer> list = new ArrayList<>();
+        System.out.println("Creating organizers...");
+
+        for (int i = 1; i <= count; i++) {
+            String username = "org" + i;
+            UUID userId = createFullUser(username, "organizer", null);
+
+            Organizer org = new Organizer(userId, username);
+            list.add(org);
+
+            System.out.println("  ✓ Organizer: " + username + " (" + userId + ")");
+        }
+        return list;
+    }
+
+    private static List<Coach> createCoaches(int count) {
+        List<Coach> list = new ArrayList<>();
+        System.out.println("Creating coaches...");
+
+        for (int i = 1; i <= count; i++) {
+            String username = "coach" + i;
+            UUID userId = createFullUser(username, "coach", null);
+
+            Coach coach = new Coach(userId, username, null);
+            list.add(coach);
+
+            System.out.println("  ✓ Coach: " + username + " (" + userId + ")");
+        }
+        return list;
+    }
+
+    private static List<Referee> createReferees(int count) {
+        List<Referee> list = new ArrayList<>();
+        System.out.println("Creating referees...");
+
+        for (int i = 1; i <= count; i++) {
+            String username = "ref" + i;
+            UUID userId = createFullUser(username, "referee", null);
+
+            Referee ref = new Referee(userId, username);
+            list.add(ref);
+
+            System.out.println("  ✓ Referee: " + username + " (" + userId + ")");
+        }
+        return list;
+    }
+
+    private static List<Student> createPlayers(int count) {
+        List<Student> list = new ArrayList<>();
+        System.out.println("Creating players...");
+
+        for (int i = 1; i <= count; i++) {
+            String username = "player" + i;
+            String school = "TestSchool";
+            UUID userId = createFullUser(username, "player", school);
+
+            Student p = new Student(userId, username, school, Role.PLAYER);
+            list.add(p);
+
+            if (i % 12 == 0 || i == count) {
+                System.out.println("  ✓ " + i + " players created...");
+            }
+        }
+        return list;
+    }
+
+    // -----------------------------------------------------------
+    // TEAMS
+    // -----------------------------------------------------------
+
+    private static List<Team> createTeamsWithDbIds(String[] schools, List<Coach> coaches) {
+        System.out.println("Creating teams (with DB IDs)...");
+        List<Team> teamsWithIds = new ArrayList<>();
+
+        for (int i = 0; i < schools.length; i++) {
+            String name = schools[i];
+            Coach coach = coaches.get(i);
+
+            Team team = new Team(name, coach);
+            team.setStats(new TeamStats("volleyball"));
+
+            //TODO: Must chnage the team creation to use TeamDB to get the IDs when testing
+            //long teamId = TeamDB.createTeam(team);
+            //team.setId(teamId);
+
+            teamsWithIds.add(team);
+            System.out.println("  ✓ Team: " + name + " (team_id=" + team.getId() + ")");
+        }
+
+        return teamsWithIds;
+    }
+
+    // -----------------------------------------------------------
+    // PLAYER ASSIGNMENT
+    // -----------------------------------------------------------
+
+    private static void assignPlayersToTeams(List<Team> teams, List<Student> players) {
+        System.out.println("Linking players to teams (6 per team)...");
+
+        int index = 0;
+        for (Team team : teams) {
+            Long teamId = team.getId();
+            if (teamId == null) {
+                System.out.println("  ✗ Team " + team.getName() + " has null ID, skipping player assignment");
+                continue;
+            }
+
+            for (int i = 0; i < 6 && index < players.size(); i++) {
+                Student p = players.get(index++);
+                boolean ok = UserDB.assignUserToTeam(p.getId(), teamId, "player");
+                if (!ok) {
+                    System.out.println("    ✗ Failed to assign " + p.getUsername() + " to " + team.getName());
+                }
+            }
+
+            System.out.println("  ✓ " + team.getName() + " now has 6 players linked (team_players).");
+        }
+    }
+
+    // -----------------------------------------------------------
+    // TOURNAMENT
+    // -----------------------------------------------------------
+
+    private static Tournament createTournament(List<Team> teams, List<Referee> refs, Organizer admin) {
+        System.out.println("Creating tournament (KO, matches only, no results)...");
+
+        // Collect courts corresponding to teams (TeamDB.createTeam already created
+        // courts)
+        List<Court> courts = new ArrayList<>();
+        for (Team t : teams) {
+            Court court = CourtDB.getCourtByTeam(t);
+            if (court != null) {
+                courts.add(court);
+            }
+        }
+
+        Tournament tournament = new Tournament.Builder(admin, "Test Tournament", TournamentType.ROUND_ROBIN)
+                .setTeams(teams)
+                .setCourts(courts)
+                .setStartDate(LocalDate.now().plusDays(5))
+                .build();
+
+        tournament.setReferees(refs);
+
+        // This will generate rounds + matches (no scores), but requires team count =
+        // power of 2
+        TournamentController.makeRounds(tournament);
+
+        boolean ok = TournamentCreator.createTournament(tournament);
+        if (!ok) {
+            System.out.println("  ✗ Tournament creation FAILED");
+        } else {
+            System.out.println("  ✓ Tournament created with rounds + matches");
+        }
+
+        return tournament;
+    }
+
+    // -----------------------------------------------------------
+    // LEAGUE CORE
+    // -------------------------------------------------------
+    // ----
+
+    private static void createLeagueCore(List<Team> teams, List<Referee> refs, Organizer admin) {
+        System.out.println("Creating minimal league core...");
+        League league = new League.Builder(admin, "Test League")
+                .startDate(LocalDate.now().plusDays(10))
+                .seasonal()
+                .teams(teams)
+                .build();
+        league.setReferees(refs);
+        try {
+            if (!LeagueDB.createLeague(league)) {
+                System.out.println("  ✗ League creation FAILED");
+                return;
+            }
+
+        } catch (Exception e) {
+            System.out.println("  ✗ Exception inserting league: " + e.getMessage());
+            e.printStackTrace();
+            return;
+        }
+
+        System.out.println("  ✓ League core seeded (league_teams + league_referees)");
+    }
+}

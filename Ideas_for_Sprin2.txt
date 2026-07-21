@@ -1,0 +1,596 @@
+package edu.augustana.csc305.project.controller;
+
+import com.google.gson.Gson;
+import com.google.gson.JsonSyntaxException;
+import io.github.cdimascio.dotenv.Dotenv;
+import okhttp3.*;
+
+import java.io.IOException;
+import java.lang.reflect.Type;
+import java.util.concurrent.*;
+
+/**
+ * Async-enabled database connection layer for Supabase.
+ * 
+ * <p>This class provides both synchronous and asynchronous database operations
+ * using a shared thread pool. All async methods return {@link CompletableFuture}
+ * for non-blocking operations.
+ * 
+ * <h2>Usage Examples</h2>
+ * 
+ * <h3>Single Async Query</h3>
+ * <pre>{@code
+ * DatabaseConnection.selectAsync("teams", "id=eq.5")
+ *     .thenAccept(response -> {
+ *         if (response.isSuccess()) {
+ *             // Process data
+ *         }
+ *     })
+ *     .exceptionally(error -> {
+ *         System.err.println("Error: " + error.getMessage());
+ *         return null;
+ *     });
+ * }</pre>
+ * 
+ * <h3>Multiple Parallel Queries</h3>
+ * <pre>{@code
+ * CompletableFuture<DbResponse> teams = DatabaseConnection.selectAsync("teams", null);
+ * CompletableFuture<DbResponse> courts = DatabaseConnection.selectAsync("courts", null);
+ * 
+ * CompletableFuture.allOf(teams, courts)
+ *     .thenRun(() -> {
+ *         DbResponse teamsData = teams.join();
+ *         DbResponse courtsData = courts.join();
+ *         // All data loaded
+ *     });
+ * }</pre>
+ * 
+ * <h3>Sequential Operations (Chain)</h3>
+ * <pre>{@code
+ * DatabaseConnection.insertAsync("teams", teamData)
+ *     .thenCompose(response -> {
+ *         long teamId = extractId(response.body);
+ *         return DatabaseConnection.insertAsync("players", playerData);
+ *     })
+ *     .thenAccept(response -> {
+ *         System.out.println("Team and player created!");
+ *     });
+ * }</pre>
+ * 
+ * <h3>Synchronous Operations (Blocking)</h3>
+ * <pre>{@code
+ * try {
+ *     DbResponse response = DatabaseConnection.select("teams", "id=eq.5");
+ *     // Process immediately
+ * } catch (IOException e) {
+ *     // Handle error
+ * }
+ * }</pre>
+ * 
+ * <h3>Blocking an Async Call</h3>
+ * <pre>{@code
+ * DbResponse response = DatabaseConnection.selectAsync("teams", "id=eq.5")
+ *     .get(); // Blocks until complete (like Python's await)
+ * }</pre>
+ * 
+ * <h2>Thread Safety</h2>
+ * All methods are thread-safe. The underlying {@link OkHttpClient} and
+ * {@link ExecutorService} handle concurrent requests safely.
+ * 
+ * <h2>Lifecycle Management</h2>
+ * Call {@link #shutdown()} when your application closes to properly
+ * terminate the thread pool:
+ * <pre>{@code
+ * @Override
+ * public void stop() {
+ *     DatabaseConnection.shutdown();
+ * }
+ * }</pre>
+ * 
+ * @author Inphinithy
+ * @version 2.0
+ * @see CompletableFuture
+ * @see DbResponse
+ */
+public class DatabaseConnection {
+    private static final Dotenv dotenv = Dotenv.load();
+    private static final String SUPABASE_URL = dotenv.get("SUPABASE_URL");
+    private static final String SUPABASE_KEY = dotenv.get("SUPABASE_KEY");
+    private static final String SUPABASE_SERVICE_KEY = dotenv.get("SUPABASE_SERVICE_KEY");
+
+    private static final OkHttpClient client = new OkHttpClient();
+    private static final Gson gson = new Gson();
+    private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+    
+    /**
+     * Shared thread pool for all async database operations.
+     * Uses 10 threads by default for optimal performance.
+     */
+    private static final ExecutorService executor = Executors.newFixedThreadPool(10);
+
+    /**
+     * Represents a database response with status code and body.
+     * 
+     * <p>Provides convenience methods to check response status:
+     * <ul>
+     *   <li>{@link #isSuccess()} - 2xx status codes</li>
+     *   <li>{@link #isCreated()} - 201 status code</li>
+     *   <li>{@link #isNoContent()} - 204 status code</li>
+     * </ul>
+     */
+    public static class DbResponse {
+        /** HTTP status code of the response */
+        public final int statusCode;
+        
+        /** Response body as a JSON string */
+        public final String body;
+
+        /**
+         * Creates a new database response.
+         * 
+         * @param statusCode the HTTP status code
+         * @param body the response body as JSON string
+         */
+        public DbResponse(int statusCode, String body) {
+            this.statusCode = statusCode;
+            this.body = body;
+        }
+
+        /**
+         * Checks if the response indicates success (2xx status codes).
+         * 
+         * @return true if status code is between 200-299, false otherwise
+         */
+        public boolean isSuccess() {
+            return statusCode >= 200 && statusCode < 300;
+        }
+
+        /**
+         * Checks if the response indicates a resource was created (201).
+         * 
+         * @return true if status code is 201, false otherwise
+         */
+        public boolean isCreated() {
+            return statusCode == 201;
+        }
+
+        /**
+         * Checks if the response has no content (204).
+         * 
+         * @return true if status code is 204, false otherwise
+         */
+        public boolean isNoContent() {
+            return statusCode == 204;
+        }
+    }
+
+    /* ===================================================================== */
+    /* CONFIGURATION GETTERS                                                 */
+    /* ===================================================================== */
+
+    /**
+     * Gets the Supabase project URL.
+     * 
+     * @return the Supabase URL from environment variables
+     */
+    public static String getSupabaseUrl() {
+        return SUPABASE_URL;
+    }
+
+    /**
+     * Gets the Supabase anonymous/public API key.
+     * 
+     * @return the Supabase API key from environment variables
+     */
+    public static String getSupabaseKey() {
+        return SUPABASE_KEY;
+    }
+
+    /**
+     * Gets the Supabase service role key (full access).
+     * 
+     * @return the Supabase service key from environment variables
+     */
+    public static String getSupabaseServiceKey() {
+        return SUPABASE_SERVICE_KEY;
+    }
+
+    /* ===================================================================== */
+    /* ASYNC METHODS                                                         */
+    /* ===================================================================== */
+
+    /**
+     * Performs a SELECT query asynchronously.
+     * 
+     * <p>Executes the query on a background thread and returns immediately.
+     * Use {@link CompletableFuture#thenAccept(java.util.function.Consumer)}
+     * to process the result when ready.
+     * 
+     * @param table the table name to query
+     * @param filters optional filters in Supabase query format (e.g., "id=eq.5"),
+     *                or null for no filters
+     * @return a CompletableFuture that completes with the database response
+     * 
+     * @throws CompletionException if an IOException occurs during execution
+     * 
+     * @see #select(String, String)
+     */
+    public static CompletableFuture<DbResponse> selectAsync(String table, String filters) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return select(table, filters);
+            } catch (IOException e) {
+                throw new CompletionException("SELECT failed: " + e.getMessage(), e);
+            }
+        }, executor);
+    }
+
+    /**
+     * Performs an INSERT operation asynchronously.
+     * 
+     * <p>Inserts data into the specified table on a background thread.
+     * The data object is automatically serialized to JSON.
+     * 
+     * @param table the table name to insert into
+     * @param data the data object to insert (will be converted to JSON)
+     * @return a CompletableFuture that completes with the database response
+     * 
+     * @throws CompletionException if an IOException occurs during execution
+     * 
+     * @see #insert(String, Object)
+     */
+    public static CompletableFuture<DbResponse> insertAsync(String table, Object data) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return insert(table, data);
+            } catch (IOException e) {
+                throw new CompletionException("INSERT failed: " + e.getMessage(), e);
+            }
+        }, executor);
+    }
+
+    /**
+     * Performs an UPDATE operation asynchronously.
+     * 
+     * <p>Updates records matching the filter criteria on a background thread.
+     * 
+     * @param table the table name to update
+     * @param filters the filter criteria (e.g., "id=eq.5")
+     * @param data the data object with updated values (will be converted to JSON)
+     * @return a CompletableFuture that completes with the database response
+     * 
+     * @throws CompletionException if an IOException occurs during execution
+     * 
+     * @see #update(String, String, Object)
+     */
+    public static CompletableFuture<DbResponse> updateAsync(String table, String filters, Object data) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return update(table, filters, data);
+            } catch (IOException e) {
+                throw new CompletionException("UPDATE failed: " + e.getMessage(), e);
+            }
+        }, executor);
+    }
+
+    /**
+     * Performs a DELETE operation asynchronously.
+     * 
+     * <p>Deletes records matching the filter criteria on a background thread.
+     * 
+     * @param table the table name to delete from
+     * @param filters the filter criteria (e.g., "id=eq.5")
+     * @return a CompletableFuture that completes with the database response
+     * 
+     * @throws CompletionException if an IOException occurs during execution
+     * 
+     * @see #delete(String, String)
+     */
+    public static CompletableFuture<DbResponse> deleteAsync(String table, String filters) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return delete(table, filters);
+            } catch (IOException e) {
+                throw new CompletionException("DELETE failed: " + e.getMessage(), e);
+            }
+        }, executor);
+    }
+
+    /**
+     * Calls a Supabase RPC function asynchronously.
+     * 
+     * <p>Executes a stored procedure or database function on a background thread.
+     * 
+     * @param functionName the name of the RPC function to call
+     * @param params the parameters object to pass (will be converted to JSON)
+     * @return a CompletableFuture that completes with the database response
+     * 
+     * @throws CompletionException if an IOException occurs during execution
+     * 
+     * @see #rpc(String, Object)
+     */
+    public static CompletableFuture<DbResponse> rpcAsync(String functionName, Object params) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return rpc(functionName, params);
+            } catch (IOException e) {
+                throw new CompletionException("RPC failed: " + e.getMessage(), e);
+            }
+        }, executor);
+    }
+
+    /* ===================================================================== */
+    /* SYNCHRONOUS METHODS                                                   */
+    /* ===================================================================== */
+
+    /**
+     * Performs a SELECT query synchronously (blocking).
+     * 
+     * <p>This method blocks until the database responds. For non-blocking
+     * operations, use {@link #selectAsync(String, String)}.
+     * 
+     * @param table the table name to query
+     * @param filters optional filters in Supabase query format (e.g., "id=eq.5"),
+     *                or null for no filters
+     * @return the database response
+     * @throws IOException if a network or I/O error occurs
+     */
+    public static DbResponse select(String table, String filters) throws IOException {
+        String url = SUPABASE_URL + "/rest/v1/" + table;
+        if (filters != null && !filters.isEmpty()) {
+            url += "?" + filters;
+        }
+        Request request = new Request.Builder()
+                .url(url)
+                .header("apikey", SUPABASE_SERVICE_KEY)
+                .header("Authorization", "Bearer " + SUPABASE_SERVICE_KEY)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .header("Prefer", "return=representation")
+                .get()
+                .build();
+
+        try (Response response = client.newCall(request).execute()) {
+            String body = response.body().string();
+            int statusCode = response.code();
+
+            System.out.println("SELECT [" + statusCode + "]: " + body);
+            return new DbResponse(statusCode, body);
+        }
+    }
+
+    /**
+     * Performs an INSERT operation synchronously (blocking).
+     * 
+     * <p>This method blocks until the database responds. For non-blocking
+     * operations, use {@link #insertAsync(String, Object)}.
+     * 
+     * @param table the table name to insert into
+     * @param data the data object to insert (will be converted to JSON)
+     * @return the database response
+     * @throws IOException if a network or I/O error occurs
+     */
+    public static DbResponse insert(String table, Object data) throws IOException {
+        String json = gson.toJson(data);
+        RequestBody body = RequestBody.create(json, JSON);
+
+        Request request = new Request.Builder()
+                .url(SUPABASE_URL + "/rest/v1/" + table)
+                .header("apikey", SUPABASE_SERVICE_KEY)
+                .header("Authorization", "Bearer " + SUPABASE_SERVICE_KEY)
+                .header("Content-Type", "application/json")
+                .header("Prefer", "return=representation")
+                .post(body)
+                .build();
+
+        try (Response response = client.newCall(request).execute()) {
+            String Rbody = response.body().string();
+            int statusCode = response.code();
+
+            System.out.println("INSERT [" + statusCode + "]: " + Rbody);
+            return new DbResponse(statusCode, Rbody);
+        }
+    }
+
+    /**
+     * Performs an UPDATE operation synchronously (blocking).
+     * 
+     * <p>This method blocks until the database responds. For non-blocking
+     * operations, use {@link #updateAsync(String, String, Object)}.
+     * 
+     * @param table the table name to update
+     * @param filters the filter criteria (e.g., "id=eq.5")
+     * @param data the data object with updated values (will be converted to JSON)
+     * @return the database response
+     * @throws IOException if a network or I/O error occurs
+     */
+    public static DbResponse update(String table, String filters, Object data) throws IOException {
+        String json = gson.toJson(data);
+        RequestBody body = RequestBody.create(json, JSON);
+
+        Request request = new Request.Builder()
+                .url(SUPABASE_URL + "/rest/v1/" + table + "?" + filters)
+                .header("apikey", SUPABASE_SERVICE_KEY)
+                .header("Authorization", "Bearer " + SUPABASE_SERVICE_KEY)
+                .header("Content-Type", "application/json")
+                .header("Prefer", "return=representation")
+                .patch(body)
+                .build();
+
+        try (Response response = client.newCall(request).execute()) {
+            String Rbody = response.body().string();
+            int statusCode = response.code();
+
+            System.out.println("UPDATE [" + statusCode + "]: " + Rbody);
+            return new DbResponse(statusCode, Rbody);
+        }
+    }
+
+    /**
+     * Performs a DELETE operation synchronously (blocking).
+     * 
+     * <p>This method blocks until the database responds. For non-blocking
+     * operations, use {@link #deleteAsync(String, String)}.
+     * 
+     * @param table the table name to delete from
+     * @param filters the filter criteria (e.g., "id=eq.5")
+     * @return the database response
+     * @throws IOException if a network or I/O error occurs
+     */
+    public static DbResponse delete(String table, String filters) throws IOException {
+        Request request = new Request.Builder()
+                .url(SUPABASE_URL + "/rest/v1/" + table + "?" + filters)
+                .header("apikey", SUPABASE_KEY)
+                .header("Authorization", "Bearer " + SUPABASE_KEY)
+                .delete()
+                .build();
+
+        try (Response response = client.newCall(request).execute()) {
+            String body = response.body().string();
+            int statusCode = response.code();
+
+            System.out.println("DELETE [" + statusCode + "]: " + body);
+            return new DbResponse(statusCode, body);
+        }
+    }
+
+    /**
+     * Calls a Supabase RPC function synchronously (blocking).
+     * 
+     * <p>This method blocks until the database responds. For non-blocking
+     * operations, use {@link #rpcAsync(String, Object)}.
+     * 
+     * @param functionName the name of the RPC function to call
+     * @param params the parameters object to pass (will be converted to JSON)
+     * @return the database response
+     * @throws IOException if a network or I/O error occurs
+     */
+    public static DbResponse rpc(String functionName, Object params) throws IOException {
+        String url = SUPABASE_URL + "/rest/v1/rpc/" + functionName;
+
+        String json = gson.toJson(params);
+        RequestBody body = RequestBody.create(json, JSON);
+
+        Request request = new Request.Builder()
+                .url(url)
+                .header("apikey", SUPABASE_SERVICE_KEY)
+                .header("Authorization", "Bearer " + SUPABASE_SERVICE_KEY)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .post(body)
+                .build();
+
+        try (Response response = client.newCall(request).execute()) {
+            String responseBody = response.body().string();
+            int status = response.code();
+
+            System.out.println("RPC " + functionName + " [" + status + "]: " + responseBody);
+            return new DbResponse(status, responseBody);
+        }
+    }
+
+    /* ===================================================================== */
+    /* JSON HELPERS                                                          */
+    /* ===================================================================== */
+
+    /**
+     * Converts an object to JSON string.
+     * 
+     * @param obj the object to serialize
+     * @return JSON string representation of the object
+     */
+    public static String makeJson(Object obj) {
+        return gson.toJson(obj);
+    }
+
+    /**
+     * Deserializes JSON string to an object with safe handling.
+     * 
+     * <p>This method handles multiple JSON formats:
+     * <ul>
+     *   <li>Standard JSON objects and arrays</li>
+     *   <li>JSON wrapped inside a JSON string (common with Supabase)</li>
+     *   <li>Null or blank strings (returns null)</li>
+     * </ul>
+     * 
+     * @param <T> the type to deserialize to
+     * @param json the JSON string to parse
+     * @param type the type information (use TypeToken for generics)
+     * @return the deserialized object, or null if parsing fails or input is null/blank
+     * 
+     * @see #fromJson(String, Class)
+     */
+    public static <T> T fromJson(String json, Type type) {
+        if (json == null || json.isBlank())
+            return null;
+
+        try {
+            // Normal parse
+            return gson.fromJson(json, type);
+        } catch (JsonSyntaxException e) {
+            // Try unwrapping "JSON inside JSON" (Supabase sometimes does this)
+            try {
+                String inner = gson.fromJson(json, String.class);
+                if (inner == null || inner.isBlank())
+                    return null;
+                return gson.fromJson(inner, type);
+            } catch (JsonSyntaxException ignored) {
+                return null;
+            }
+        }
+    }
+
+    /**
+     * Deserializes JSON string to an object (convenience method for simple types).
+     * 
+     * <p>For generic types (like {@code List<Team>}), use
+     * {@link #fromJson(String, Type)} with a TypeToken instead:
+     * <pre>{@code
+     * Type listType = new TypeToken<List<Team>>(){}.getType();
+     * List<Team> teams = DatabaseConnection.fromJson(json, listType);
+     * }</pre>
+     * 
+     * @param <T> the type to deserialize to
+     * @param json the JSON string to parse
+     * @param clazz the class to deserialize to
+     * @return the deserialized object, or null if parsing fails or input is null/blank
+     */
+    public static <T> T fromJson(String json, Class<T> clazz) {
+        return fromJson(json, (Type) clazz);
+    }
+
+    /* ===================================================================== */
+    /* LIFECYCLE MANAGEMENT                                                  */
+    /* ===================================================================== */
+
+    /**
+     * Shuts down the async executor service.
+     * 
+     * <p>Call this method when your application is closing to properly
+     * terminate all background threads. The executor will attempt a graceful
+     * shutdown, waiting up to 10 seconds for tasks to complete before
+     * forcing termination.
+     * 
+     * <p><b>Example usage in JavaFX:</b>
+     * <pre>{@code
+     * @Override
+     * public void stop() {
+     *     DatabaseConnection.shutdown();
+     * }
+     * }</pre>
+     * 
+     * <p><b>Thread Safety:</b> This method is thread-safe but should only
+     * be called once during application shutdown.
+     */
+    public static void shutdown() {
+        executor.shutdown();
+        try {
+            if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
+                executor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            executor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+    }
+}
